@@ -1,0 +1,15 @@
+__pycache__/
+*.pdf
+*.log
+*.env*
+.dev.vars*
+state/
+archive/
+routes.json
+baseline.json
+ledger.json
+dashboard.json
+result.json
+verified.json
+reviews.json
+*.lock.tmp

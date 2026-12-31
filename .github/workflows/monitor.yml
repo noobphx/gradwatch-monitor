@@ -1,0 +1,42 @@
+name: Public monitor runner
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+    - cron: '17,27,47,57 * * * *'
+  workflow_dispatch:
+    inputs:
+      refresh:
+        type: boolean
+        description: Force full refresh
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: monitoring-main
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main' && vars.ENABLED == 'yes' && (github.event.schedule != '17,27,47,57 * * * *' || vars.FAST == 'yes')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    environment: monitor
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - run: >-
+          python -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r requirements.lock
+      - name: Update
+        env:
+          STATE_REPO: ${{ secrets.STATE_REPO }}
+          STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
+          FORCE: ${{ inputs.refresh }}
+        run: |
+          ulimit -c 0
+          python -B ci.py >/dev/null 2>&1 || { echo 'Monitor unavailable. Check configuration or retry.'; exit 1; }
+
