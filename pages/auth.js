@@ -32,37 +32,27 @@ function validConfig(user, pass) {
 
 const digest = text => crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
 
-// Temporary pre-live build. Never emit any request or binding values.
 export async function authorize(request, env) {
-  const reject = (stage, challenge=false) => {
-    const response = deny(challenge);
-    try {
-      if (env.LIVE === undefined && env.READ_TOKEN === undefined)
-        response.headers.set("X-GW-Check", "p1-" + stage);
-    } catch { /* no diagnostics when binding access fails */ }
-    return response;
-  };
   try {
     const url = new URL(request.url);
     const host = request.headers.get("Host");
-    if (url.protocol !== "https:") return reject("S");
-    if (!["GET","HEAD"].includes(request.method)) return reject("M");
-    if (typeof env.HOST !== "string" || !/^[a-z0-9.-]+$/.test(env.HOST)) return reject("B");
-    if (url.host !== env.HOST) return reject("U");
+    if (url.protocol !== "https:") return deny();
+    if (!["GET","HEAD"].includes(request.method)) return deny();
+    if (typeof env.HOST !== "string" || !/^[a-z0-9.-]+$/.test(env.HOST)) return deny();
+    if (url.host !== env.HOST) return deny();
     // A Host authority can explicitly include the HTTPS default port.
     if (host !== null) {
-      if (!/^[A-Za-z0-9.-]+(?::443)?$/.test(host)) return reject("H");
-      if (host.toLowerCase().replace(/:443$/, "") !== env.HOST) return reject("H");
+      if (!/^[A-Za-z0-9.-]+(?::443)?$/.test(host)) return deny();
+      if (host.toLowerCase().replace(/:443$/, "") !== env.HOST) return deny();
     }
-    if (typeof env.LOGIN_USER !== "string" || typeof env.LOGIN_PASSWORD !== "string" || !env.LOGIN_USER || !env.LOGIN_PASSWORD) return reject("C0");
-    if (!validConfig(env.LOGIN_USER,env.LOGIN_PASSWORD)) return reject("C");
+    if (!validConfig(env.LOGIN_USER,env.LOGIN_PASSWORD)) return deny();
     const value = request.headers.get("Authorization") || "";
-    if (value.length > 300 || !/^Basic [A-Za-z0-9+/]+={0,2}$/i.test(value)) return reject("A", true);
+    if (value.length > 300 || !/^Basic [A-Za-z0-9+/]+={0,2}$/i.test(value)) return deny(true);
     const [actual, expected] = await Promise.all([
       digest(value.slice(6)),
       digest(btoa(env.LOGIN_USER + ":" + env.LOGIN_PASSWORD))
     ]);
-    if (!crypto.subtle.timingSafeEqual(actual,expected)) return reject("A", true);
+    if (!crypto.subtle.timingSafeEqual(actual,expected)) return deny(true);
     return null;
-  } catch { return reject("E"); }
+  } catch { return deny(); }
 }
