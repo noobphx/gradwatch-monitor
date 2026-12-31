@@ -54,6 +54,7 @@ export async function authorize(request, env) {
       if (!/^[A-Za-z0-9.-]+(?::443)?$/.test(host)) return reject("H");
       if (host.toLowerCase().replace(/:443$/, "") !== env.HOST) return reject("H");
     }
+    if (typeof env.LOGIN_USER !== "string" || typeof env.LOGIN_PASSWORD !== "string" || !env.LOGIN_USER || !env.LOGIN_PASSWORD) return reject("C0");
     if (!validConfig(env.LOGIN_USER,env.LOGIN_PASSWORD)) return reject("C");
     const value = request.headers.get("Authorization") || "";
     if (value.length > 300 || !/^Basic [A-Za-z0-9+/]+={0,2}$/i.test(value)) return reject("A", true);
