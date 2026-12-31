@@ -1,13 +1,12 @@
 name: Public monitor runner
 on:
   schedule:
-    - cron: '7,37 * * * *'
-    - cron: '17,27,47,57 * * * *'
+    - cron: '7 */3 * * *'
   workflow_dispatch:
     inputs:
       refresh:
         type: boolean
-        description: Force full refresh
+        description: Controlled check of eligible sources only
         default: false
 permissions:
   contents: read
@@ -16,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   update:
-    if: github.ref == 'refs/heads/main' && vars.ENABLED == 'yes' && (github.event.schedule != '17,27,47,57 * * * *' || vars.FAST == 'yes')
+    if: github.ref == 'refs/heads/main' && vars.ENABLED == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 23
     environment: monitor

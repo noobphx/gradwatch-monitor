@@ -30,7 +30,7 @@ def render():
  ticks={}
  for u,x in rows.items():
   if not x:continue
-  ticks[w.key(u)]=[int(x.pop(k,0)) for k in ['ts','full','audit']]
+  ticks[w.key(u)]=[int(x.pop(k,0)) for k in ['ts','full','audit','lastSuccess']]
   for k in ('time','verified','deferred'):x.pop(k,None)
   w.put(w.path(u),x)
   display[u]['key']=w.key(u)
@@ -43,10 +43,9 @@ if __name__=='__main__':
   if not w.re.fullmatch('[0-9a-f]{64}',key):raise ValueError()
   f=P('state')/(key+'.json')
   if f.exists():
-   x=w.read(f);x.update(zip(['ts','full','audit'],vals));w.put(f,x)
+   x=w.read(f);x.update(zip(['ts','full','audit','lastSuccess'],vals));w.put(f,x)
  if len(w.sources)>350:raise ValueError('source cap')
  if '--render' not in sys.argv:
-  if '--force' in sys.argv:os.environ['REFRESH']='1'
   result=w.run('--force' in sys.argv)
   w.put(P('result.json'),{k:result[k] for k in ['time','errors','events']})
  render()

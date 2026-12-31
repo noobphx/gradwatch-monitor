@@ -21,37 +21,139 @@ approved={host(u) for u in sources}
 def allowed(u,origin):
  z=urlsplit(u)
  return z.scheme in ('http','https') and not z.username and z.port in (None,80,443) and z.hostname and (z.hostname in approved or z.hostname.endswith('.ac.jp') and z.hostname.split('.')[-3:]==host(origin).split('.')[-3:])
-locks=defaultdict(threading.Lock);last={};bots={}
+from email.utils import parsedate_to_datetime
+from math import ceil
+PERIOD=180*60
+BOOK=P('backoff.json')
+guard=threading.RLock()
+locks=defaultdict(threading.Lock)
+rule_locks=defaultdict(threading.Lock)
+last={};bots={};pauses={};healthy=set()
+trace=threading.local()
+
+class Paused(Exception):pass
+
+def domain(url):
+ return key(host(url).rstrip('.').encode('idna').decode('ascii').lower())
+
+def stamp(value):
+ try:return dt.datetime.fromtimestamp(value,dt.timezone(dt.timedelta(hours=9))).isoformat(timespec='seconds')
+ except (OSError,OverflowError,ValueError):return '超出日期范围，保持暂停'
+
+def retry_time(value,clock):
+ text=(value or '').strip()
+ try:
+  if re.fullmatch('[0-9]+',text):
+   text=text.lstrip('0') or '0'
+   return ceil(clock)+int(text) if len(text)<100 else 10**100
+  when=parsedate_to_datetime(text)
+  if not when.tzinfo:when=when.replace(tzinfo=dt.timezone.utc)
+  return ceil(when.timestamp())
+ except (TypeError,ValueError,OverflowError):return 0
+
+def active(keys):
+ with guard:
+  entry=max((pauses.get(k,{}) for k in keys),key=lambda e:e.get('until',0),default={})
+  return entry if entry.get('until',0)>time.time() else None
+
+def suspend(k,reason,hard=False,retry=None):
+ with guard:
+  clock=time.time()
+  n=min(4,pauses.get(k,{}).get('count',0)+1)
+  hours=min(24,(6 if hard else 3)*2**(n-1))
+  until=max(ceil(clock)+hours*3600,retry_time(retry,clock))
+  pauses[k]=dict(count=n,until=until,reason=reason)
+  put(BOOK,pauses)
+ raise Paused(reason)
+
+def begin(old):
+ bots.clear();healthy.clear();pauses.clear()
+ if BOOK.exists():
+  pauses.update(read(BOOK))
+  if any(not re.fullmatch('[0-9a-f]{64}',k) or not isinstance(x.get('until'),int)
+         or not 1<=x['count']<=4 or not isinstance(x.get('reason'),str) for k,x in pauses.items()):
+   raise ValueError('invalid private backoff state')
+  return
+ # First upgrade only: honor recent explicit refusals from the previous runner.
+ for u,x in old.items():
+  if not re.search(r'\b(?:403|429)\b|robots 禁止',x.get('error','')):continue
+  until=ceil(x.get('ts',0))+21600
+  if until<=time.time():continue
+  for k in {domain(u),domain(x.get('final') or u)}:
+   if pauses.get(k,{}).get('until',0)<until:
+    pauses[k]=dict(count=1,until=until,reason='升级前访问受限')
+ put(BOOK,pauses)
+
+def exchange(url,headers,rules=None):
+ # Never hold two domain locks, including during robots redirects.
+ k=domain(url);robot=rules is None
+ trace.keys.add(k)
+ with locks[k]:
+  if active([k]):raise Paused()
+  if not robot and not rules.can_fetch('GradWatch',url):
+   suspend(k,'robots 禁止',True)
+  delay=max(1.5,(rules.crawl_delay('GradWatch') if rules else 0) or 0)
+  wait=delay+last.get(k,0)-time.time()
+  if wait>60:suspend(k,'robots Crawl-delay',True,str(ceil(wait)))
+  if wait>0:time.sleep(wait)
+  last[k]=time.time()
+  prefix='robots ' if robot else ''
+  try:
+   with requests.get(url,headers={'User-Agent':'GradWatch/1.0',**headers},
+                     timeout=(8,9 if robot else 20),stream=True,allow_redirects=False) as r:
+    status=r.status_code;retry=r.headers.get('Retry-After')
+    if status in (401,403,429) or status in (502,503,504) or (retry and status>=300):
+     suspend(k,prefix+'HTTP '+str(status),bool(retry) or status not in (502,503,504),retry)
+    if r.is_redirect:return status,r.headers,None
+    if robot:
+     if status not in (200,404,410):suspend(k,prefix+str(status),True)
+     return status,r.headers,r.content.decode('utf-8-sig','replace') if status==200 else ''
+    r.raise_for_status()
+    data=bytearray()
+    for chunk in r.iter_content(65536):
+     data+=chunk
+     if len(data)>95000000:raise ValueError('超过95MB')
+    with guard:healthy.add(k)
+    return status,r.headers,bytes(data)
+  except requests.HTTPError:raise
+  except requests.RequestException as exc:
+   suspend(k,prefix+'网络异常 '+type(exc).__name__)
+
+def policy(base,u):
+ with rule_locks[base]:
+  if base in bots:return bots[base]
+  rb=base+'/robots.txt'
+  for _ in range(4):
+   status,headers,text=exchange(rb,{})
+   if text is not None:
+    rp=RobotFileParser();rp.parse(text.splitlines());bots[base]=rp;return rp
+   target=urljoin(rb,headers['Location'])
+   if (not allowed(target,u) or not urlsplit(target).path.endswith('/robots.txt')
+       or (rb.startswith('https:') and not target.startswith('https:'))):
+    suspend(domain(base),'robots 规则重定向待核',True)
+   rb=target
+  suspend(domain(base),'robots 重定向过多',True)
+
 def fetch(u,h):
  v=u
  for _ in range(6):
   if not allowed(v,u) or v.startswith('http:') and u.startswith('https:'):raise ValueError('重定向域待核 '+v)
+  if active([domain(v)]):trace.keys.add(domain(v));raise Paused()
   z=urlsplit(v);base=z.scheme+'://'+z.netloc
-  with locks[z.hostname]:
-   if base not in bots:
-    try:
-     rb=base+'/robots.txt'
-     for _ in range(4):
-      b=requests.get(rb,timeout=9,allow_redirects=False)
-      if not b.is_redirect:break
-      rb=urljoin(rb,b.headers['Location'])
-      if not allowed(rb,u) or not urlsplit(rb).path.endswith('/robots.txt'):raise ValueError('规则重定向待核')
-     if b.status_code not in (200,404,410):raise ValueError(str(b.status_code))
-     rp=RobotFileParser();rp.parse(b.text.splitlines() if b.ok else []);bots[base]=rp
-    except Exception as e:bots[base]=str(e)
-   rp=bots[base]
-   if isinstance(rp,str):raise ValueError('robots '+rp)
-   if not rp.can_fetch('GradWatch',v):raise ValueError('robots 禁止')
-   time.sleep(max(0,max(1.5,rp.crawl_delay('GradWatch') or 0)+last.get(base,0)-time.time()))
-   last[base]=time.time()
-   with requests.get(v,headers={'User-Agent':'GradWatch/1.0',**h},timeout=(8,20),stream=True,allow_redirects=False) as r:
-    if r.is_redirect:v=urljoin(v,r.headers['Location']);continue
-    r.raise_for_status();data=bytearray()
-    for chunk in r.iter_content(65536):
-     data+=chunk
-     if len(data)>95000000:raise ValueError('超过95MB')
-    return v,r.status_code,r.headers,bytes(data)
+  status,headers,data=exchange(v,h,policy(base,u))
+  if data is not None:return v,status,headers,data
+  v=urljoin(v,headers['Location'])
  raise ValueError('重定向过多')
+
+def blocked(u,s):
+ return active([domain(u),domain(s.get('final') or u),*s.get('via',[])])
+
+def mark(s,entry):
+ if not s.get('deferred') and s.get('error'):s['lastFailure']=s['error']
+ s.update(deferred=True,retryAt=stamp(entry['until']),reason=entry['reason'])
+ s['error']='退避 · '+entry['reason']+' · 下次允许 '+s['retryAt']+' · 最近成功 '+(stamp(s['lastSuccess']) if s.get('lastSuccess') else '未知')
+ return s
+
 terms=r'入試要領|入学者選抜|大学院入試|修士課程|博士前期|博士課程前期|出願書類|入試日程|募集要項|募集要領|募集案内|入試要項|入学試験要項|学生募集|出願要項|出願資格|入試変更|選抜方法|一般選抜|修士課程入試|博士前期課程入試|入試情報|募集事項|youkou|boshu'
 def parse(data,v):
  b=bs4.BeautifulSoup(data,'html.parser')
@@ -84,21 +186,23 @@ def inspect(data,ids):
   if any(t in x for t in chunks if t not in ['研究科','博士前期課程','修士課程','博士課程','前期課程'] and not t.endswith('研究科')):matched.append(i)
  return year,dict(evidence),matched,[k for k,p in {'一般':'一般選抜|一般入試|一般入学試験','修士':'修士|博士[（(]?前期','特别':'特別選抜|特別入試','博士后期':'博士後期','外校':'他大学|学外','2027实施':'2027年|令和9年','秋冬':'冬季|第2次','指南':'募集要項|試験要項'}.items() if re.search(p,x)]
 def check(item):
- u,ids=item;p=path(u);s=read(p);before=s.get('hash');s.update(url=u,ids=ids,time=now(),ts=time.time(),error='')
+ u,ids=item;p=path(u);s=read(p);before=s.get('hash')
+ s.update(url=u,ids=ids)
+ if not s.get('lastSuccess') and before:
+  s['lastSuccess']=s.get('full',0) if s.get('error') else s.get('ts') or s.get('full',0)
+ entry=blocked(u,s)
+ if entry:
+  put(p,mark(s,entry));return s
+ trace.keys=set()
+ if s.get('error') and not s.get('deferred'):s['lastFailure']=s['error']
+ s.pop('retryAt',None);s.pop('reason',None)
  try:
   h={}
-  s['deferred']=False
-  if before and time.time()-s.get('audit',0)<86400 and not os.getenv('REFRESH'):
+  if before and time.time()-s.get('audit',s.get('full',0))<86400:
    if s.get('etag'):h['If-None-Match']=s['etag']
    if s.get('modified'):h['If-Modified-Since']=s['modified']
-  for attempt in range(2):
-   try:
-    v,status,headers,data=fetch(u,h);break
-   except (requests.Timeout,requests.ConnectionError,requests.HTTPError) as ex:
-    if attempt or isinstance(ex,requests.exceptions.SSLError) or (ex.response is not None and ex.response.status_code not in [502,503,504]):raise
-    time.sleep(4)
-  if not h and status==200:s['audit']=time.time()
-  s['verified']=now()
+  v,status,headers,data=fetch(u,h)
+  if status==304 and (not before or not h):raise ValueError('缺少缓存原件')
   if status!=304:
    digest=sha(data)
    if data.startswith(b'%PDF'):
@@ -114,10 +218,23 @@ def check(item):
     if s.get('kind')=='pdf' or urlsplit(u).path.lower().endswith('.pdf'):raise ValueError('原件未返回PDF')
     s.update(kind='html',links=parse(data,v))
    s.update(hash=digest,final=v,etag=headers.get('ETag'),modified=headers.get('Last-Modified'),full=time.time())
+  if not h and status==200:s['audit']=time.time()
+  s.update(error='',lastSuccess=time.time(),verified=now())
+ except Paused:
+  s['via']=sorted(trace.keys)
+  entry=blocked(u,s)
+  if not entry:raise
+  put(p,mark(s,entry));return s
  except Exception as e:s['error']=str(e)[:350]
+ s.update(time=now(),ts=time.time(),deferred=False,via=sorted(trace.keys))
  put(p,s);return s
 def parallel(items):
- with cf.ThreadPoolExecutor(6) as ex:return list(ex.map(check,sorted(items,key=lambda a:len(sources[a[0]]))))
+ # One queue per origin, so a slow host cannot occupy the entire pool.
+ groups=defaultdict(list)
+ for item in items:groups[domain(item[0])].append(item)
+ def drain(group):return [check(item) for item in group]
+ with cf.ThreadPoolExecutor(6) as ex:
+  return [row for group in ex.map(drain,groups.values()) for row in group]
 def diff(a,b):
  changes={}
  for k in a.keys()|b.keys():
@@ -127,15 +244,16 @@ def diff(a,b):
 def relevant(t):
  return bool(re.search(terms,t,re.I)) and not re.search('博士後期|博士課程後期|博士課程[(（]後期|経済的負担|外国人博士|学内選抜|推薦のみ|学部入試|社会人専用|外国人留学生特別|内部推薦',t)
 def interval(ids):
- today=dt.date.fromisoformat(now()[:10])
- return 600 if any(-120<=(dt.date.fromisoformat(routes[i]['date'])-today).days<=35 for i in ids if routes[i]['date'].startswith('20')) else 1800
+ return PERIOD
 def snapshot():
  return {u:read(path(u)) for u in sources}
 def run(force=False,init=False):
- bots.clear()
  ledger=read(P('ledger.json'));base=read(P('baseline.json'))
  sources.update(ledger.get('extra',{}))
- old=snapshot();done=parallel([(u,ids) for u,ids in sources.items() if not init and (force or time.time()-old[u].get('ts',0)>=interval(ids)-90)])
+ old=snapshot()
+ begin(old)
+ done=parallel([(u,ids) for u,ids in sources.items() if not init and not blocked(u,old[u]) and
+                (force or old[u].get('deferred') or time.time()-old[u].get('ts',0)>=interval(ids))])
  events=[];seen=set(ledger.get('seen',[]));new={}
  def emit(kind,s,ref,title,notify=False):
   k=key(kind+(s['url'] if kind=='link' else '')+ref)
@@ -155,10 +273,21 @@ def run(force=False,init=False):
   ledger.setdefault('extra',{}).update(new);sources.update(new);children=parallel(list(new.items()));done+=children
   more={}
   for child in children:
+   if child.get("error"):continue
    for v,t in child.get('links',{}).items():
     if '.pdf' in v.lower() and relevant(t) and allowed(v,child['url']) and v not in sources and len(more)<30:more[v]=child['ids']
   ledger['extra'].update(more);sources.update(more);done+=parallel(list(more.items()))
+ for k in healthy:
+  if not active([k]):pauses.pop(k,None)
+ put(BOOK,pauses)
  allrows=snapshot()
+ for u,x in allrows.items():
+  entry=blocked(u,x)
+  if entry and not init and (not x.get('deferred') or x.get('retryAt')!=stamp(entry['until'])):
+   x.update(url=u,ids=sources[u])
+   if not x.get('lastSuccess') and x.get('hash'):
+    x['lastSuccess']=x.get('full',0) if x.get('error') else x.get('ts') or x.get('full',0)
+   put(path(u),mark(x,entry))
  for s in done:
   if s['error'] or s.get('deferred') or s.get('kind')!='pdf':continue
   u=s['url'];v=s['versions'][-1];prior=old.get(u,{}).get("hash") and old[u] or base.get(u,{})
@@ -170,9 +299,10 @@ def run(force=False,init=False):
   tags=v['tags'];strong=bool(v.get('matched')) and '特别' not in tags and '博士后期' not in tags and '2027实施' in tags and v['year']=='2028' and all(k in tags for k in ['修士','一般','指南'])
   if (not prior.get('hash') and not v['evidence']) or prior.get('hash') or u in ledger.get('extra',{}) or strong:
    emit('document',s,s['hash'],v['year']+' / '+','.join(tags),strong and not any(b.get('hash')==s['hash'] for b in base.values()) and bool(v.get('changes') or not prior.get('hash')))
+  if allrows[u].get('deferred'):allrows[u]['versions']=s['versions'];s=allrows[u]
   put(path(u),s)
  ledger['seen']=sorted(seen);ledger.setdefault('events',[]).extend(events);put(P('ledger.json'),ledger)
- result=dict(schema=1,time=now(),events=events,candidates=[e for e in ledger['events'] if e['status']=='待核'],errors=[dict(url=u,ids=sources[u],error=x.get('error') or '未检查') for u,x in allrows.items() if not x or x.get('error')])
+ result=dict(schema=1,time=now(),events=events,candidates=[e for e in ledger['events'] if e['status']=='待核'],errors=[dict(url=u,ids=sources[u],error=x.get('error') or '未检查',retryAt=x.get('retryAt'),reason=x.get('reason'),lastSuccess=stamp(x['lastSuccess']) if x.get('lastSuccess') else None) for u,x in allrows.items() if not x or x.get('error')])
  put(P('result.json'),result);return result
 _run=run
 def run(force=False,init=False):

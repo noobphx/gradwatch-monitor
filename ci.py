@@ -1,5 +1,5 @@
 """Only this process handles the remote credential. No untrusted paths as commands."""
-import os,sys,base64,subprocess,tempfile,re,time,shutil
+import json,os,sys,base64,subprocess,tempfile,re,time,shutil
 from pathlib import Path
 import requests
 here=Path(__file__).resolve().parent
@@ -25,25 +25,42 @@ def cycle(d,url,auth,force=False):
   for f in ['routes.json','baseline.json','reviews.json','ledger.json','state']:
    if (d/f).is_dir():shutil.copytree(d/f,work/f)
    else:shutil.copyfile(d/f,work/f)
-  if (d/'ticks.json').exists():shutil.copyfile(d/'ticks.json',work/'ticks.json')
-  subprocess.run([sys.executable,'-E','-s',str(here/'scan.py')]+(['--force'] if force else []),cwd=work,env={k:os.environ[k] for k in ('PATH','SYSTEMROOT','LD_LIBRARY_PATH') if k in os.environ},timeout=840,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  for f in ('ticks.json','backoff.json'):
+   if (d/f).exists():shutil.copyfile(d/f,work/f)
+  interrupted=False
+  try:
+   subprocess.run([sys.executable,'-E','-s',str(here/'scan.py')]+(['--force'] if force else []),cwd=work,env={k:os.environ[k] for k in ('PATH','SYSTEMROOT','LD_LIBRARY_PATH') if k in os.environ},timeout=840,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+   # Preserve only stricter pauses on abort, never partial event or archive data.
+   interrupted=True
   if any(f.is_symlink() for f in work.rglob('*')):raise ValueError()
-  paths=[]
-  for f in work.rglob('*'):
-   name=f.relative_to(work).as_posix()
-   if not re.fullmatch(r'(?:ledger|ticks|verified|dashboard|result)\.json|state/[a-f0-9]{64}\.json|archive/[a-f0-9]{2}/[a-f0-9]{64}\.pdf',name):continue
-   (d/name).parent.mkdir(parents=True,exist_ok=True)
-   shutil.copyfile(f,d/name);paths.append(name)
-  if 'dashboard.json' not in paths:raise ValueError()
+  if interrupted:
+   target=d/'backoff.json'
+   previous=json.loads(target.read_text('utf8')) if target.exists() else {}
+   for k,x in json.loads((work/'backoff.json').read_text('utf8')).items():
+    if x['until']>previous.get(k,{}).get('until',0):previous[k]=x
+   target.write_text(json.dumps(previous,indent=1),'utf8')
+   paths=['backoff.json']
+  else:
+   paths=[]
+   for f in work.rglob('*'):
+    name=f.relative_to(work).as_posix()
+    if not re.fullmatch(r'(?:ledger|ticks|backoff|verified|dashboard|result)\.json|state/[a-f0-9]{64}\.json|archive/[a-f0-9]{2}/[a-f0-9]{64}\.pdf',name):continue
+    (d/name).parent.mkdir(parents=True,exist_ok=True)
+    shutil.copyfile(f,d/name);paths.append(name)
+   if 'dashboard.json' not in paths:raise ValueError()
  if sum((d/name).stat().st_size for name in paths)>180000000:raise ValueError()
  git(d,'add','--sparse','--',*paths,auth=auth)
- if not git(d,'diff','--cached','--name-only'):return
+ if not git(d,'diff','--cached','--name-only'):
+  if interrupted:raise RuntimeError()
+  return
  git(d,'commit','-qm','Refresh monitor',auth=auth)
  for n in range(2):
-  try:git(d,'push','origin','HEAD:refs/heads/main',auth=auth);return
+  try:git(d,'push','origin','HEAD:refs/heads/main',auth=auth);break
   except subprocess.CalledProcessError:
    if n:raise
    time.sleep(6)
+ if interrupted:raise RuntimeError()
 def main():
  repo=os.environ.pop('STATE_REPO')
  token=os.environ.pop('STATE_TOKEN')

@@ -13,3 +13,6 @@ result.json
 verified.json
 reviews.json
 *.lock.tmp
+
+backoff.json
+ticks.json
